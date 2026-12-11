@@ -1,0 +1,669 @@
+"""Telegram bot for downloading public social profile photos."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import os
+import re
+from html.parser import HTMLParser
+from datetime import datetime, timezone
+from io import BytesIO
+from urllib.parse import quote, urljoin, urlparse
+
+import httpx
+from dotenv import load_dotenv
+from pymongo import AsyncMongoClient
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram.constants import ChatAction
+from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+load_dotenv()
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+)
+logger = logging.getLogger("pfp_bot")
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
+MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "pfp_downloader").strip()
+YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
+HISTORY_TTL_DAYS = max(1, int(os.getenv("HISTORY_TTL_DAYS", "30")))
+MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
+
+PLATFORM_NAMES = {
+    "telegram": "Telegram",
+    "instagram": "Instagram",
+    "threads": "Threads",
+    "tiktok": "TikTok",
+    "youtube": "YouTube",
+    "x": "X",
+    "facebook": "Facebook",
+    "reddit": "Reddit",
+    "twitch": "Twitch",
+    "pinterest": "Pinterest",
+    "bluesky": "Bluesky",
+}
+
+PROFILE_DOMAINS = {
+    "instagram": ("instagram.com",),
+    "threads": ("threads.com", "threads.net"),
+    "tiktok": ("tiktok.com",),
+    "x": ("x.com", "twitter.com"),
+    "facebook": ("facebook.com", "fb.com"),
+    "reddit": ("reddit.com", "redd.it"),
+    "twitch": ("twitch.tv",),
+    "pinterest": ("pinterest.com",),
+    "youtube": ("youtube.com",),
+}
+
+IMAGE_CDNS = {
+    "instagram": ("cdninstagram.com", "fbcdn.net", "fbsbx.com"),
+    "threads": ("cdninstagram.com", "fbcdn.net", "fbsbx.com"),
+    "tiktok": ("tiktokcdn.com", "tiktokcdn-us.com", "byteimg.com", "byteoversea.com"),
+    "x": ("twimg.com",),
+    "facebook": ("fbcdn.net", "fbsbx.com"),
+    "reddit": ("redditmedia.com", "redditstatic.com", "redd.it"),
+    "twitch": ("jtvnw.net", "cloudfront.net"),
+    "pinterest": ("pinimg.com",),
+    "youtube": ("yt3.ggpht.com", "yt3.googleusercontent.com", "ytimg.com", "googleusercontent.com"),
+}
+
+
+def main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("✈️ Telegram", callback_data="platform:telegram"),
+             InlineKeyboardButton("📷 Instagram", callback_data="platform:instagram")],
+            [InlineKeyboardButton("🧵 Threads", callback_data="platform:threads"),
+             InlineKeyboardButton("🎵 TikTok", callback_data="platform:tiktok")],
+            [InlineKeyboardButton("▶️ YouTube", callback_data="platform:youtube"),
+             InlineKeyboardButton("𝕏 X", callback_data="platform:x")],
+            [InlineKeyboardButton("📘 Facebook", callback_data="platform:facebook"),
+             InlineKeyboardButton("👽 Reddit", callback_data="platform:reddit")],
+            [InlineKeyboardButton("🟣 Twitch", callback_data="platform:twitch"),
+             InlineKeyboardButton("📌 Pinterest", callback_data="platform:pinterest")],
+            [InlineKeyboardButton("🦋 Bluesky", callback_data="platform:bluesky")],
+            [
+                InlineKeyboardButton("🕘 Recent requests", callback_data="action:history"),
+                InlineKeyboardButton("❔ Help", callback_data="action:help"),
+            ],
+            [InlineKeyboardButton("🧹 Clear history", callback_data="action:clear_history")],
+        ]
+    )
+
+
+class SocialMetaParser(HTMLParser):
+    """Read common profile-image metadata without depending on page CSS."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.image: str | None = None
+        self.title: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key.lower(): value for key, value in attrs if value is not None}
+        if tag.lower() == "meta":
+            key = (values.get("property") or values.get("name") or "").lower()
+            if key in {"og:image", "og:image:url", "twitter:image", "twitter:image:src"} and not self.image:
+                self.image = values.get("content")
+            if key == "og:title" and not self.title:
+                self.title = values.get("content")
+
+
+def _host_is_allowed(host: str, domains: tuple[str, ...]) -> bool:
+    host = host.lower().rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def parse_public_profile_url(platform: str, value: str) -> str:
+    domains = PROFILE_DOMAINS[platform]
+    raw = value.strip()
+    if raw.startswith("@"):  # Handle-only input
+        raw = raw[1:]
+    if "://" not in raw and "/" not in raw:
+        if not re.fullmatch(r"[\w.-]{1,100}", raw, flags=re.UNICODE):
+            raise ValueError(f"Send a {PLATFORM_NAMES[platform]} username or public profile URL.")
+        handle = quote(raw, safe="@._-")
+        roots = {
+            "instagram": f"https://www.instagram.com/{handle}/",
+            "threads": f"https://www.threads.com/@{handle}",
+            "tiktok": f"https://www.tiktok.com/@{handle}",
+            "x": f"https://x.com/{handle}",
+            "facebook": f"https://www.facebook.com/{handle}",
+            "reddit": f"https://www.reddit.com/user/{handle}/",
+            "twitch": f"https://www.twitch.tv/{handle}",
+            "pinterest": f"https://www.pinterest.com/{handle}/",
+            "youtube": (
+                f"https://www.youtube.com/channel/{handle}"
+                if re.fullmatch(r"UC[a-zA-Z0-9_-]{20,30}", handle)
+                else f"https://www.youtube.com/@{handle}"
+            ),
+        }
+        return roots[platform]
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Send a {PLATFORM_NAMES[platform]} profile URL using HTTP or HTTPS.")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if not _host_is_allowed(host, domains):
+        raise ValueError(f"Send a {PLATFORM_NAMES[platform]} username or profile URL.")
+    parts = [part for part in parsed.path.split("/") if part]
+    if platform in {"instagram", "x", "twitch", "pinterest"} and len(parts) != 1:
+        raise ValueError("Send a profile page URL, not a post, video, or pin link.")
+    if platform in {"threads", "tiktok"} and (not parts or not parts[0].startswith("@") or len(parts) != 1):
+        raise ValueError("Send a public profile page URL, not a post link.")
+    if platform == "reddit" and (len(parts) < 2 or parts[0].lower() not in {"user", "u"}):
+        raise ValueError("Send a Reddit user profile URL such as reddit.com/user/example.")
+    if platform == "youtube" and not (
+        (len(parts) == 1 and parts[0].startswith("@"))
+        or (len(parts) == 2 and parts[0] in {"channel", "user"})
+    ):
+        raise ValueError("Send a YouTube channel page URL, not a video link.")
+    if platform == "facebook" and not parts:
+        raise ValueError("Send a Facebook public profile or page URL.")
+    return parsed.geturl()
+
+
+async def get_public_page_photo(platform: str, value: str) -> tuple[bytes, str]:
+    profile_url = parse_public_profile_url(platform, value)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers=headers) as client:
+        response = await client.get(profile_url)
+        if not _host_is_allowed(response.url.host or "", PROFILE_DOMAINS[platform]):
+            raise ValueError("The platform redirected away from its profile site.")
+        response.raise_for_status()
+        if len(response.content) > 5 * 1024 * 1024:
+            raise LookupError("That profile page returned too much data to inspect.")
+        parser = SocialMetaParser()
+        parser.feed(response.text)
+        if not parser.image:
+            raise LookupError(
+                f"{PLATFORM_NAMES[platform]} did not expose a public profile image for that account. "
+                "The profile may be private, require sign-in, or be temporarily blocking requests."
+            )
+        image_url = urljoin(str(response.url), html.unescape(parser.image))
+        image_host = (urlparse(image_url).hostname or "").lower()
+        if urlparse(image_url).scheme != "https" or not _host_is_allowed(image_host, IMAGE_CDNS[platform]):
+            raise LookupError("The profile page returned an image from an unrecognized image host.")
+        image_response = await client.get(image_url)
+        image_response.raise_for_status()
+        final_image_host = (image_response.url.host or "").lower()
+        if not _host_is_allowed(final_image_host, IMAGE_CDNS[platform]):
+            raise LookupError("The profile image redirected to an unrecognized host.")
+        if not image_response.headers.get("content-type", "").lower().startswith("image/"):
+            raise LookupError("The platform did not return a profile image.")
+        data = image_response.content
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise ValueError("That image is larger than Telegram's 10 MB photo limit.")
+        return data, parser.title or f"{PLATFORM_NAMES[platform]} profile"
+
+
+async def get_bluesky_photo(value: str) -> tuple[bytes, str]:
+    raw = value.strip()
+    if raw.startswith("https://") or raw.startswith("http://"):
+        parsed = urlparse(raw)
+        if (parsed.hostname or "").lower().removeprefix("www.") != "bsky.app":
+            raise ValueError("Send a Bluesky handle or bsky.app profile link.")
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) != 2 or parts[0] != "profile":
+            raise ValueError("Send a Bluesky profile URL, not a post link.")
+        actor = parts[1]
+    else:
+        actor = raw.removeprefix("@").strip()
+    if not actor or len(actor) > 253:
+        raise ValueError("Send a Bluesky handle or profile link.")
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+        response = await client.get("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile", params={"actor": actor})
+        response.raise_for_status()
+        profile = response.json()
+        image_url = profile.get("avatar")
+        if not image_url:
+            raise LookupError("Bluesky has no public profile image for that account.")
+        parsed_image = urlparse(image_url)
+        if parsed_image.scheme != "https" or parsed_image.hostname != "cdn.bsky.app":
+            raise LookupError("Bluesky returned an unrecognized image URL.")
+        image_response = await client.get(image_url)
+        image_response.raise_for_status()
+        if image_response.url.host != "cdn.bsky.app":
+            raise LookupError("Bluesky redirected the profile image to an unrecognized host.")
+        data = image_response.content
+        if not image_response.headers.get("content-type", "").lower().startswith("image/"):
+            raise LookupError("Bluesky did not return a profile image.")
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise ValueError("That image is larger than Telegram's 10 MB photo limit.")
+        return data, profile.get("displayName") or f"@{profile.get('handle', actor)}"
+
+
+def back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main menu", callback_data="action:menu")]])
+
+
+def selection_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Download all", callback_data="photos:all")],
+            [InlineKeyboardButton("Cancel", callback_data="action:menu")],
+        ]
+    )
+
+
+def parse_youtube_identifier(value: str) -> tuple[str, str]:
+    """Return (filter, identifier) for official YouTube channels.list lookup."""
+    raw = value.strip()
+    if re.fullmatch(r"UC[a-zA-Z0-9_-]{20,30}", raw):
+        return "id", raw
+    if raw.startswith("@") and re.fullmatch(r"@[\w.-]{3,100}", raw, flags=re.UNICODE):
+        return "forHandle", raw
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host not in {"youtube.com", "m.youtube.com", "youtu.be"}:
+        raise ValueError("Send a YouTube channel URL, @handle, or channel ID.")
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        raise ValueError("I couldn't find a channel in that link. Send a channel URL or @handle.")
+    if parts[0].startswith("@"):
+        return "forHandle", parts[0]
+    if parts[0] == "channel" and len(parts) > 1 and re.fullmatch(r"UC[a-zA-Z0-9_-]{20,30}", parts[1]):
+        return "id", parts[1]
+    if parts[0] == "user" and len(parts) > 1:
+        return "forUsername", parts[1]
+    raise ValueError("That looks like a YouTube link, but not a channel link. Send the channel page URL.")
+
+
+async def get_youtube_photo(value: str) -> tuple[bytes, str]:
+    if not YOUTUBE_API_KEY:
+        return await get_public_page_photo("youtube", value)
+    filter_name, identifier = parse_youtube_identifier(value)
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+        response = await client.get(
+            "https://www.googleapis.com/youtube/v3/channels",
+            params={"part": "snippet", filter_name: identifier, "key": YOUTUBE_API_KEY},
+        )
+        response.raise_for_status()
+        channels = response.json().get("items", [])
+        if not channels:
+            raise LookupError("I couldn't find a public YouTube channel for that link or handle.")
+        channel = channels[0]
+        snippet = channel.get("snippet", {})
+        thumbnails = snippet.get("thumbnails", {})
+        image_url = next(
+            (thumbnails[key].get("url") for key in ("maxres", "high", "medium", "default") if thumbnails.get(key, {}).get("url")),
+            None,
+        )
+        if not image_url:
+            raise LookupError("YouTube has no profile image available for that channel yet.")
+        image_response = await client.get(image_url)
+        image_response.raise_for_status()
+        data = image_response.content
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise ValueError("That image is larger than Telegram's 10 MB photo limit.")
+        return data, snippet.get("title", "YouTube channel")
+
+
+def parse_telegram_target(value: str) -> str | int:
+    raw = value.strip()
+    if re.fullmatch(r"-100\d{5,}", raw) or re.fullmatch(r"-\d{5,}", raw):
+        return int(raw)
+    if re.fullmatch(r"\d{4,}", raw):
+        return int(raw)
+    if raw.startswith("@") and re.fullmatch(r"@[A-Za-z0-9_]{5,32}", raw):
+        return raw
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host not in {"t.me", "telegram.me"}:
+        raise ValueError("Send a Telegram @username, t.me link, or numeric user/chat ID.")
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts or parts[0] in {"joinchat", "addstickers", "proxy", "s"}:
+        raise ValueError("Send a public Telegram username link such as t.me/example.")
+    if parts[0].startswith("+"):
+        raise ValueError("Private invite links cannot be used for profile photo lookup. Send a numeric chat ID instead.")
+    return "@" + parts[0]
+
+
+async def download_telegram_file(bot, file_id: str) -> bytes:
+    file = await bot.get_file(file_id)
+    data = await file.download_as_bytearray()
+    if len(data) > MAX_DOWNLOAD_BYTES:
+        raise ValueError("That image is larger than Telegram's 10 MB photo limit.")
+    return bytes(data)
+
+
+async def get_chat_photo(bot, target: str | int) -> tuple[bytes, str] | None:
+    chat = await bot.get_chat(target)
+    if not chat.photo:
+        return None
+    name = chat.title or (f"@{chat.username}" if chat.username else "Telegram chat")
+    return await download_telegram_file(bot, chat.photo.big_file_id), name
+
+
+async def save_request(context: ContextTypes.DEFAULT_TYPE, user_id: int, platform: str, target: str, status: str) -> None:
+    db = context.application.bot_data.get("db")
+    if db is None:
+        return
+    now = datetime.now(timezone.utc)
+    try:
+        await db.users.update_one(
+            {"_id": user_id},
+            {"$set": {"last_seen": now}, "$setOnInsert": {"created_at": now}},
+            upsert=True,
+        )
+        await db.requests.insert_one(
+            {"user_id": user_id, "platform": platform, "target": target[:200], "status": status, "created_at": now}
+        )
+    except Exception:
+        logger.exception("Could not save request history")
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.clear()
+    await update.effective_message.reply_text(
+        "<b>Profile Photo Downloader</b>\n\nChoose a platform to get started.\n\n"
+        "Choose from Telegram, Instagram, Threads, TikTok, YouTube, X, Facebook, Reddit, Twitch, Pinterest, and Bluesky.\n\n"
+        "Send a public profile username or link. Some networks limit automated access to public page information.",
+        parse_mode="HTML",
+        reply_markup=main_keyboard(),
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (
+        "<b>How it works</b>\n\n"
+        "• Telegram channel/group: send a public @username, t.me link, or chat ID such as <code>-100…</code>.\n"
+        "• Telegram user: send a numeric user ID. I’ll ask which profile photo number to download, or you can choose all.\n"
+        "• Your own Telegram photos: use the button below.\n"
+        "• For Instagram, Threads, TikTok, X, Facebook, Reddit, Twitch, and Pinterest, send a public profile username or link.\n"
+        "• For YouTube and Bluesky, send a channel/profile URL, handle, or ID.\n\n"
+        "Page-based lookups read public profile metadata. A network can block or limit requests, and private profiles are not accessed."
+        " Telegram bots cannot turn an arbitrary user @username into a Telegram user ID."
+    )
+    await update.effective_message.reply_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📥 My Telegram photos", callback_data="action:own")],
+             [InlineKeyboardButton("⬅️ Main menu", callback_data="action:menu")]]
+        ),
+    )
+
+
+async def begin_telegram(update: Update, context: ContextTypes.DEFAULT_TYPE, *, own: bool = False) -> None:
+    user_id = update.effective_user.id if own else None
+    if own:
+        await begin_user_photos(update, context, user_id, "your Telegram account")
+        return
+    context.user_data["platform"] = "telegram"
+    context.user_data.pop("photo_target", None)
+    await update.effective_message.reply_text(
+        "Send a Telegram @username, public t.me link, or numeric user/chat ID.\n\n"
+        "For a user's photo history, enter their numeric user ID. Usernames alone do not reveal user IDs to bots.",
+        reply_markup=back_keyboard(),
+    )
+
+
+async def begin_user_photos(update: Update, context: ContextTypes.DEFAULT_TYPE, target_id: int, label: str) -> None:
+    photos = await context.bot.get_user_profile_photos(user_id=target_id, offset=0, limit=100)
+    if photos.total_count == 0:
+        await update.effective_message.reply_text("No Telegram profile photos are available to this bot for that user.", reply_markup=back_keyboard())
+        return
+    context.user_data["photo_target"] = {"user_id": target_id, "total": photos.total_count}
+    context.user_data.pop("platform", None)
+    await update.effective_message.reply_text(
+        f"I can access <b>{photos.total_count}</b> profile photo(s) for {html.escape(label)}.\n"
+        f"Reply with a number from <b>1–{photos.total_count}</b>, or choose all.\n"
+        "Photo 1 is the newest.",
+        parse_mode="HTML",
+        reply_markup=selection_keyboard(),
+    )
+
+
+async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, index: int) -> None:
+    state = context.user_data.get("photo_target")
+    if not state:
+        await update.effective_message.reply_text("Start a Telegram photo lookup first.", reply_markup=main_keyboard())
+        return
+    total = state["total"]
+    if index < 1 or index > total:
+        await update.effective_message.reply_text(f"Choose a number from 1 to {total}, or choose all.", reply_markup=selection_keyboard())
+        return
+    try:
+        photo_page = await context.bot.get_user_profile_photos(user_id=state["user_id"], offset=index - 1, limit=1)
+        if not photo_page.photos:
+            await update.effective_message.reply_text("That photo is no longer available.", reply_markup=back_keyboard())
+            return
+        size = photo_page.photos[0][-1]
+        data = await download_telegram_file(context.bot, size.file_id)
+        await update.effective_message.reply_photo(BytesIO(data), caption=f"Telegram profile photo {index} of {total}")
+    except TelegramError:
+        logger.exception("Could not send selected profile photo")
+        await update.effective_message.reply_text("Telegram couldn't download or send that photo. Please try again.", reply_markup=back_keyboard())
+        return
+    await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} photo:{index}", "success")
+    context.user_data.pop("photo_target", None)
+    await update.effective_message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
+
+
+async def send_all_user_photos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    state = context.user_data.get("photo_target")
+    if not state:
+        await update.effective_message.reply_text("Start a Telegram photo lookup first.", reply_markup=main_keyboard())
+        return
+    total = state["total"]
+    await update.effective_message.reply_text(f"Downloading {total} profile photo(s)…")
+    await context.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_PHOTO)
+    sent = 0
+    try:
+        for offset in range(0, total, 10):
+            page = await context.bot.get_user_profile_photos(
+                user_id=state["user_id"], offset=offset, limit=min(10, total - offset)
+            )
+            media = []
+            for photo_group in page.photos:
+                data = await download_telegram_file(context.bot, photo_group[-1].file_id)
+                media.append(InputMediaPhoto(BytesIO(data)))
+            if len(media) == 1:
+                await update.effective_message.reply_photo(media[0].media, caption=f"Telegram profile photo {offset + 1}")
+            elif media:
+                await update.effective_message.reply_media_group(media)
+                await asyncio.sleep(1)
+            sent += len(media)
+        if sent == 0:
+            await update.effective_message.reply_text("No profile photos were available to download.")
+        else:
+            await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} all ({sent})", "success")
+            await update.effective_message.reply_text(f"Sent {sent} profile photo(s).", reply_markup=main_keyboard())
+    except TelegramError:
+        logger.exception("Telegram failed while sending the profile photo album")
+        await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} all ({sent})", "partial" if sent else "error")
+        await update.effective_message.reply_text(
+            f"Telegram stopped the upload after {sent} photo(s). Please try again later.", reply_markup=main_keyboard()
+        )
+    finally:
+        context.user_data.pop("photo_target", None)
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (update.effective_message.text or "").strip()
+    photo_state = context.user_data.get("photo_target")
+    if photo_state:
+        if text.lower() == "all":
+            await send_all_user_photos(update, context)
+            return
+        if text.isdecimal():
+            await send_selected_user_photo(update, context, int(text))
+            return
+        await update.effective_message.reply_text(
+            f"Reply with a number from 1 to {photo_state['total']}, or choose all.", reply_markup=selection_keyboard()
+        )
+        return
+
+    platform = context.user_data.get("platform")
+    if not platform:
+        await update.effective_message.reply_text("Choose a platform first:", reply_markup=main_keyboard())
+        return
+    await update.effective_message.reply_text("Looking up that profile photo…")
+    try:
+        if platform == "telegram":
+            target = parse_telegram_target(text)
+            if isinstance(target, int) and target > 0:
+                photos = await context.bot.get_user_profile_photos(user_id=target, offset=0, limit=1)
+                if photos.total_count:
+                    await begin_user_photos(update, context, target, f"user {target}")
+                    return
+            result = await get_chat_photo(context.bot, target)
+            if result is None:
+                raise LookupError("That Telegram chat has no profile photo, or the bot cannot access it.")
+            data, title = result
+            await update.effective_message.reply_photo(BytesIO(data), caption=f"Telegram profile photo — {title}")
+            await save_request(context, update.effective_user.id, "telegram", str(target), "success")
+        elif platform == "youtube":
+            data, title = await get_youtube_photo(text)
+            await update.effective_message.reply_photo(BytesIO(data), caption=f"YouTube channel photo — {title}")
+            await save_request(context, update.effective_user.id, "youtube", text, "success")
+        elif platform == "bluesky":
+            data, title = await get_bluesky_photo(text)
+            await update.effective_message.reply_photo(BytesIO(data), caption=f"Bluesky profile photo — {title}")
+            await save_request(context, update.effective_user.id, "bluesky", text, "success")
+        elif platform in PROFILE_DOMAINS:
+            data, title = await get_public_page_photo(platform, text)
+            await update.effective_message.reply_photo(BytesIO(data), caption=f"{PLATFORM_NAMES[platform]} profile photo — {title}")
+            await save_request(context, update.effective_user.id, platform, text, "success")
+        else:
+            raise ValueError("Choose a supported platform from the menu.")
+        context.user_data.pop("platform", None)
+        await update.effective_message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
+    except (ValueError, LookupError, RuntimeError) as exc:
+        await save_request(context, update.effective_user.id, platform, text, "unavailable")
+        await update.effective_message.reply_text(str(exc), reply_markup=back_keyboard())
+    except (BadRequest, Forbidden) as exc:
+        logger.info("Provider rejected lookup: %s", exc)
+        await save_request(context, update.effective_user.id, platform, text, "unavailable")
+        await update.effective_message.reply_text(
+            "Telegram couldn't access that profile. Check the ID or username and make sure the bot can access the chat.",
+            reply_markup=back_keyboard(),
+        )
+    except (httpx.HTTPError, TelegramError) as exc:
+        logger.warning("Provider request failed: %s", exc)
+        await save_request(context, update.effective_user.id, platform, text, "error")
+        await update.effective_message.reply_text("The platform request failed. Please try again in a moment.", reply_markup=back_keyboard())
+    except Exception:
+        logger.exception("Unexpected lookup error")
+        await save_request(context, update.effective_user.id, platform, text, "error")
+        await update.effective_message.reply_text("Something went wrong. Please try again later.", reply_markup=back_keyboard())
+
+
+async def show_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    db = context.application.bot_data.get("db")
+    if db is None:
+        await update.effective_message.reply_text("Request history is unavailable until MongoDB is configured.", reply_markup=back_keyboard())
+        return
+    rows = await db.requests.find({"user_id": user_id}).sort("created_at", -1).limit(10).to_list(length=10)
+    if not rows:
+        body = "No recent requests yet."
+    else:
+        lines = ["<b>Your recent requests</b>"]
+        for row in rows:
+            when = row["created_at"].astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            lines.append(f"• {html.escape(row['platform'].title())} · {html.escape(row['target'])} · {html.escape(row['status'])} · {when}")
+        body = "\n".join(lines)
+    await update.effective_message.reply_text(body, parse_mode="HTML", reply_markup=back_keyboard())
+
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    action = query.data or ""
+    if action == "action:menu":
+        context.user_data.clear()
+        await query.message.reply_text("Choose a platform:", reply_markup=main_keyboard())
+    elif action == "action:help":
+        await help_command(update, context)
+    elif action == "action:history":
+        await show_history(update, context)
+    elif action == "action:clear_history":
+        db = context.application.bot_data.get("db")
+        if db is None:
+            await query.message.reply_text("MongoDB is not configured.", reply_markup=back_keyboard())
+        else:
+            result = await db.requests.delete_many({"user_id": update.effective_user.id})
+            await query.message.reply_text(f"Cleared {result.deleted_count} saved request(s).", reply_markup=back_keyboard())
+    elif action == "action:own":
+        try:
+            await begin_telegram(update, context, own=True)
+        except TelegramError:
+            logger.exception("Could not load own profile photos")
+            await query.message.reply_text("Telegram could not load your profile photos right now.", reply_markup=back_keyboard())
+    elif action.startswith("platform:"):
+        platform = action.split(":", 1)[1]
+        if platform in PLATFORM_NAMES:
+            context.user_data.clear()
+            if platform == "telegram":
+                await begin_telegram(update, context)
+            else:
+                context.user_data["platform"] = platform
+                prompt = (
+                    "Send a YouTube channel URL, @handle, or channel ID."
+                    if platform == "youtube"
+                    else "Send a public profile @username or profile URL."
+                )
+                if platform == "bluesky":
+                    prompt = "Send a Bluesky handle or bsky.app profile link."
+                await query.message.reply_text(prompt, reply_markup=back_keyboard())
+    elif action == "photos:all":
+        await send_all_user_photos(update, context)
+
+
+async def post_init(application: Application) -> None:
+    if not MONGODB_URI:
+        logger.warning("MONGODB_URI is missing; request history will be disabled")
+        return
+    client = AsyncMongoClient(MONGODB_URI, serverSelectionTimeoutMS=8000)
+    await client.admin.command("ping")
+    db = client[MONGODB_DATABASE]
+    await db.requests.create_index("created_at", expireAfterSeconds=HISTORY_TTL_DAYS * 86400)
+    await db.requests.create_index([("user_id", 1), ("created_at", -1)])
+    application.bot_data["mongo_client"] = client
+    application.bot_data["db"] = db
+    logger.info("Connected to MongoDB database %s", MONGODB_DATABASE)
+
+
+async def post_shutdown(application: Application) -> None:
+    client = application.bot_data.get("mongo_client")
+    if client is not None:
+        await client.close()
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("Set TELEGRAM_BOT_TOKEN in your environment or .env file.")
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CallbackQueryHandler(callbacks))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    logger.info("Starting profile photo bot")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()

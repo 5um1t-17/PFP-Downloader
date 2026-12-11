@@ -2,3 +2,5 @@ python-telegram-bot>=21.10,<23
 pymongo[srv]>=4.11,<5
 httpx>=0.27,<1
 python-dotenv>=1.0,<2
+fastapi>=0.115,<1
+uvicorn>=0.30,<1

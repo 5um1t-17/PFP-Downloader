@@ -647,9 +647,9 @@ async def post_shutdown(application: Application) -> None:
         await client.close()
 
 
-def main() -> None:
+def build_telegram_application() -> Application:
     if not BOT_TOKEN:
-        raise SystemExit("Set TELEGRAM_BOT_TOKEN in your environment or .env file.")
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN in the Render Environment settings.")
     application = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -661,6 +661,11 @@ def main() -> None:
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CallbackQueryHandler(callbacks))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    return application
+
+
+def main() -> None:
+    application = build_telegram_application()
     logger.info("Starting profile photo bot")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 

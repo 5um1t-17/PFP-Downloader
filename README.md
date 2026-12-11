@@ -25,6 +25,18 @@ A button-driven Python Telegram bot for retrieving public profile pictures. It s
    python bot.py
    ```
 
+## Deploy on Render Free
+
+Use a **Web Service** rather than a Background Worker. The web service receives Telegram updates through a webhook and binds to Render's assigned port.
+
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `uvicorn web:app --host 0.0.0.0 --port $PORT`
+- **Health Check Path:** `/healthz`
+
+In the Render service's **Environment** settings, add `TELEGRAM_BOT_TOKEN` and `MONGODB_URI` (plus `YOUTUBE_API_KEY` if desired). Render automatically provides `RENDER_EXTERNAL_URL`, which `web.py` uses to register the Telegram webhook. No webhook URL or webhook secret needs to be added. Do not run `python bot.py` as the Render start command; that starts polling and does not open Render's required HTTP port.
+
+Render Free web services spin down after 15 minutes without inbound traffic and take about a minute to wake when the next request arrives. A bot that receives no messages for a while can sleep, so its first update after idle may be delayed. [Render free instance limits](https://render.com/docs/free)
+
 ## Bot controls
 
 - `/start` — open the platform menu

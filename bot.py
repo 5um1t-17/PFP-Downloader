@@ -838,15 +838,17 @@ async def post_init(application: Application) -> None:
             from telethon.sessions import StringSession
             session = StringSession(TG_SESSION_STRING)
         else:
-            session = TG_SESSION
-        client = TelegramClient(session, int(TG_API_ID), TG_API_HASH)
-        await client.connect()
-        if await client.is_user_authorized():
-            application.bot_data["mtproto_client"] = client
-            logger.info("Connected Telegram MTProto session")
-        else:
-            await client.disconnect()
-            logger.warning("MTProto session is not authorized. Run authorize_telegram.py first")
+            session = None
+            logger.warning("TG_SESSION_STRING is missing. Telegram video lookup is disabled; set the secret in Render.")
+        if session is not None:
+            client = TelegramClient(session, int(TG_API_ID), TG_API_HASH)
+            await client.connect()
+            if await client.is_user_authorized():
+                application.bot_data["mtproto_client"] = client
+                logger.info("Connected Telegram MTProto session")
+            else:
+                await client.disconnect()
+                logger.warning("MTProto session is not authorized. Run authorize_telegram.py first")
     elif TG_API_ID or TG_API_HASH:
         logger.warning("Set both TG_API_ID and TG_API_HASH to enable video profile lookup")
     if not MONGODB_URI:

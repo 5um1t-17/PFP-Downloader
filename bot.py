@@ -34,6 +34,9 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
 )
 logger = logging.getLogger("pfp_bot")
+# httpx logs full request URLs at INFO; Telegram API URLs contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
@@ -41,6 +44,33 @@ MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "pfp_downloader").strip()
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
 HISTORY_TTL_DAYS = max(1, int(os.getenv("HISTORY_TTL_DAYS", "30")))
 MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
+TG_API_ID = os.getenv("TG_API_ID", "").strip()
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+TG_SESSION = os.getenv("TG_SESSION", "telegram_admin").strip()
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Remove configured credentials from log messages, including formatted errors."""
+
+    def __init__(self, secrets_to_redact: list[str]) -> None:
+        super().__init__()
+        self.secrets_to_redact = [secret for secret in secrets_to_redact if secret]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        for secret in self.secrets_to_redact:
+            message = message.replace(secret, "[REDACTED]")
+        record.msg = message
+        record.args = ()
+        return True
+
+
+secret_filter = SecretRedactionFilter([BOT_TOKEN, YOUTUBE_API_KEY, MONGODB_URI])
+for log_handler in logging.getLogger().handlers:
+    log_handler.addFilter(secret_filter)
 
 PLATFORM_NAMES = {
     "telegram": "Telegram",
@@ -69,6 +99,7 @@ PROFILE_DOMAINS = {
 }
 
 IMAGE_CDNS = {
+    "telegram": ("telesco.pe", "telegram.org"),
     "instagram": ("cdninstagram.com", "fbcdn.net", "fbsbx.com"),
     "threads": ("cdninstagram.com", "fbcdn.net", "fbsbx.com"),
     "tiktok": ("tiktokcdn.com", "tiktokcdn-us.com", "byteimg.com", "byteoversea.com"),
@@ -212,6 +243,54 @@ async def get_public_page_photo(platform: str, value: str) -> tuple[bytes, str]:
         return data, parser.title or f"{PLATFORM_NAMES[platform]} profile"
 
 
+async def get_unavatar_photo(platform: str, username: str) -> tuple[bytes, str]:
+    """Fallback for public usernames when a platform blocks its page/API lookup."""
+    handle = username.strip().removeprefix("@").strip()
+    if not re.fullmatch(r"[\w.-]{1,100}", handle, flags=re.UNICODE):
+        raise ValueError(f"Send a valid {PLATFORM_NAMES[platform]} username.")
+    image_url = f"https://unavatar.io/{platform}/{quote(handle, safe='._-')}"
+    async with httpx.AsyncClient(
+        timeout=25,
+        follow_redirects=True,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        },
+    ) as client:
+        response = await client.get(image_url)
+        if response.status_code == 404:
+            raise LookupError(f"No public {PLATFORM_NAMES[platform]} profile image was found for @{handle}.")
+        if response.status_code == 429:
+            raise LookupError(f"The {PLATFORM_NAMES[platform]} avatar lookup is rate-limited. Try again later.")
+        response.raise_for_status()
+        if not response.headers.get("content-type", "").lower().startswith("image/"):
+            raise LookupError(f"No public {PLATFORM_NAMES[platform]} profile image was found for @{handle}.")
+        allowed_hosts = IMAGE_CDNS.get(platform, ()) + ("unavatar.io",)
+        final_host = (response.url.host or "").lower()
+        if not _host_is_allowed(final_host, allowed_hosts):
+            raise LookupError("The avatar provider redirected to an unrecognized image host.")
+        data = response.content
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise ValueError("That image is larger than Telegram's 10 MB photo limit.")
+        return data, f"@{handle}"
+
+
+async def get_instagram_photo(value: str) -> tuple[bytes, str]:
+    """Read a profile image from public page metadata without a paid API."""
+    profile_url = parse_public_profile_url("instagram", value)
+    parts = [part for part in urlparse(profile_url).path.split("/") if part]
+    if not parts:
+        raise ValueError("Send an Instagram username or profile link.")
+    username = parts[0].removeprefix("@")
+    try:
+        return await get_public_page_photo("instagram", value)
+    except (httpx.HTTPError, LookupError):
+        raise LookupError(
+            f"Instagram did not expose a public profile image for @{username}. "
+            "Its free, no-login lookup is currently blocked or unavailable for this profile."
+        ) from None
+
+
 async def get_bluesky_photo(value: str) -> tuple[bytes, str]:
     raw = value.strip()
     if raw.startswith("https://") or raw.startswith("http://"):
@@ -250,6 +329,15 @@ async def get_bluesky_photo(value: str) -> tuple[bytes, str]:
 
 def back_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main menu", callback_data="action:menu")]])
+
+
+def instagram_fallback_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Open free web downloader", url="https://instappa.com/instagram-display-picture-downloader/")],
+            [InlineKeyboardButton("⬅️ Main menu", callback_data="action:menu")],
+        ]
+    )
 
 
 def selection_keyboard() -> InlineKeyboardMarkup:
@@ -350,6 +438,17 @@ async def get_chat_photo(bot, target: str | int) -> tuple[bytes, str] | None:
     return await download_telegram_file(bot, chat.photo.big_file_id), name
 
 
+async def get_telegram_username_photo(bot, target: str) -> tuple[bytes, str]:
+    """Resolve public Telegram usernames through the bot API, then public avatar lookup."""
+    try:
+        photo = await get_chat_photo(bot, target)
+        if photo is not None:
+            return photo
+    except (BadRequest, Forbidden):
+        pass
+    return await get_unavatar_photo("telegram", target)
+
+
 async def save_request(context: ContextTypes.DEFAULT_TYPE, user_id: int, platform: str, target: str, status: str) -> None:
     db = context.application.bot_data.get("db")
     if db is None:
@@ -383,12 +482,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     text = (
         "<b>How it works</b>\n\n"
         "• Telegram channel/group: send a public @username, t.me link, or chat ID such as <code>-100…</code>.\n"
-        "• Telegram user: send a numeric user ID. I’ll ask which profile photo number to download, or you can choose all.\n"
+        "• Telegram user: send a public @username or t.me link for the current photo; use a numeric user ID to select from photo history.\n"
         "• Your own Telegram photos: use the button below.\n"
         "• For Instagram, Threads, TikTok, X, Facebook, Reddit, Twitch, and Pinterest, send a public profile username or link.\n"
         "• For YouTube and Bluesky, send a channel/profile URL, handle, or ID.\n\n"
-        "Page-based lookups read public profile metadata. A network can block or limit requests, and private profiles are not accessed."
-        " Telegram bots cannot turn an arbitrary user @username into a Telegram user ID."
+        "Forward a Telegram message to identify its user, group, or channel source. Public profile lookups can be blocked or rate-limited; private profiles are not accessed."
     )
     await update.effective_message.reply_text(
         text,
@@ -409,7 +507,8 @@ async def begin_telegram(update: Update, context: ContextTypes.DEFAULT_TYPE, *, 
     context.user_data.pop("photo_target", None)
     await update.effective_message.reply_text(
         "Send a Telegram @username, public t.me link, or numeric user/chat ID.\n\n"
-        "For a user's photo history, enter their numeric user ID. Usernames alone do not reveal user IDs to bots.",
+        "A username can retrieve the current public photo. Enter a user's numeric ID to choose from their photo history. "
+        "You can also forward a message from that account here.",
         reply_markup=back_keyboard(),
     )
 
@@ -430,6 +529,76 @@ async def begin_user_photos(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     )
 
 
+async def handle_forwarded(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    origin = getattr(message, "forward_origin", None)
+    if origin is None:
+        # Older Telegram message fields are retained as a compatibility fallback.
+        forwarded_user = getattr(message, "forward_from", None)
+        forwarded_chat = getattr(message, "forward_from_chat", None)
+        if forwarded_user is not None:
+            await begin_user_photos(update, context, forwarded_user.id, forwarded_user.full_name)
+            return
+        if forwarded_chat is not None:
+            origin_type = "chat"
+            source_chat = forwarded_chat
+        else:
+            await message.reply_text("Telegram hid the original sender. Send a public username or numeric user ID instead.", reply_markup=back_keyboard())
+            return
+    else:
+        origin_type = getattr(origin, "type", "")
+        if origin_type == "user":
+            sender = origin.sender_user
+            label = sender.username and f"@{sender.username}" or sender.full_name
+            try:
+                await begin_user_photos(update, context, sender.id, label)
+            except TelegramError:
+                await message.reply_text(
+                    "Telegram did not let the bot read this forwarded user's profile photos.", reply_markup=back_keyboard()
+                )
+            return
+        if origin_type == "channel":
+            source_chat = origin.chat
+        elif origin_type == "chat":
+            source_chat = origin.sender_chat
+        elif origin_type == "hidden_user":
+            await message.reply_text(
+                "Telegram hid the original sender, so I can't resolve their photo from this forward. "
+                "Send their public @username or numeric user ID instead.",
+                reply_markup=back_keyboard(),
+            )
+            return
+        else:
+            await message.reply_text("I couldn't identify the source of that forwarded message.", reply_markup=back_keyboard())
+            return
+
+    label = getattr(source_chat, "title", None) or getattr(source_chat, "username", None) or "forwarded chat"
+    source_photo = getattr(source_chat, "photo", None)
+    try:
+        if source_photo is not None:
+            data = await download_telegram_file(context.bot, source_photo.big_file_id)
+            photo = (data, label)
+        else:
+            target = getattr(source_chat, "username", None) or source_chat.id
+            try:
+                photo = await get_chat_photo(context.bot, target)
+            except (BadRequest, Forbidden):
+                photo = None
+            if photo is None and getattr(source_chat, "username", None):
+                photo = await get_unavatar_photo("telegram", source_chat.username)
+        if photo is None:
+            raise LookupError("Telegram did not provide a profile photo for that forwarded chat.")
+        data, title = photo
+        await message.reply_photo(BytesIO(data), caption=f"Telegram profile photo — {title}")
+        await save_request(context, update.effective_user.id, "telegram", f"forward:{label}", "success")
+        await message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
+    except (LookupError, ValueError, BadRequest, Forbidden) as exc:
+        await message.reply_text(str(exc), reply_markup=back_keyboard())
+    except TelegramError:
+        logger.exception("Unable to download the forwarded chat photo")
+        await message.reply_text("Telegram couldn't retrieve that forwarded chat photo.", reply_markup=back_keyboard())
+
+
 async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, index: int) -> None:
     state = context.user_data.get("photo_target")
     if not state:
@@ -440,6 +609,24 @@ async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT
         await update.effective_message.reply_text(f"Choose a number from 1 to {total}, or choose all.", reply_markup=selection_keyboard())
         return
     try:
+        mtproto = context.application.bot_data.get("mtproto_client")
+        if mtproto is not None:
+            from telethon import functions
+            entity = await mtproto.get_entity(state["user_id"])
+            photos = await mtproto(functions.photos.GetUserPhotosRequest(
+                user_id=entity, offset=index - 1, max_id=0, limit=1
+            ))
+            if photos.photos:
+                profile_media = photos.photos[0]
+                video_sizes = getattr(profile_media, "video_sizes", None) or []
+                if video_sizes:
+                    video = await mtproto.download_media(profile_media, file=bytes)
+                    if video:
+                        await update.effective_message.reply_video(BytesIO(video), caption=f"Telegram profile video {index} of {total}")
+                        await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} video:{index}", "success")
+                        context.user_data.pop("photo_target", None)
+                        await update.effective_message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
+                        return
         photo_page = await context.bot.get_user_profile_photos(user_id=state["user_id"], offset=index - 1, limit=1)
         if not photo_page.photos:
             await update.effective_message.reply_text("That photo is no longer available.", reply_markup=back_keyboard())
@@ -523,7 +710,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 if photos.total_count:
                     await begin_user_photos(update, context, target, f"user {target}")
                     return
-            result = await get_chat_photo(context.bot, target)
+            if isinstance(target, str):
+                result = await get_telegram_username_photo(context.bot, target)
+            else:
+                result = await get_chat_photo(context.bot, target)
             if result is None:
                 raise LookupError("That Telegram chat has no profile photo, or the bot cannot access it.")
             data, title = result
@@ -537,6 +727,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             data, title = await get_bluesky_photo(text)
             await update.effective_message.reply_photo(BytesIO(data), caption=f"Bluesky profile photo — {title}")
             await save_request(context, update.effective_user.id, "bluesky", text, "success")
+        elif platform == "instagram":
+            data, title = await get_instagram_photo(text)
+            await update.effective_message.reply_photo(BytesIO(data), caption=f"Instagram profile photo — {title}")
+            await save_request(context, update.effective_user.id, "instagram", text, "success")
         elif platform in PROFILE_DOMAINS:
             data, title = await get_public_page_photo(platform, text)
             await update.effective_message.reply_photo(BytesIO(data), caption=f"{PLATFORM_NAMES[platform]} profile photo — {title}")
@@ -547,14 +741,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.effective_message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
     except (ValueError, LookupError, RuntimeError) as exc:
         await save_request(context, update.effective_user.id, platform, text, "unavailable")
-        await update.effective_message.reply_text(str(exc), reply_markup=back_keyboard())
+        if platform == "instagram" and isinstance(exc, LookupError):
+            await update.effective_message.reply_text(str(exc), reply_markup=instagram_fallback_keyboard())
+        else:
+            await update.effective_message.reply_text(str(exc), reply_markup=back_keyboard())
     except (BadRequest, Forbidden) as exc:
         logger.info("Provider rejected lookup: %s", exc)
         await save_request(context, update.effective_user.id, platform, text, "unavailable")
-        await update.effective_message.reply_text(
-            "Telegram couldn't access that profile. Check the ID or username and make sure the bot can access the chat.",
-            reply_markup=back_keyboard(),
-        )
+        if platform == "telegram":
+            message = (
+                "Telegram returned <b>Chat not found</b>. An @username can identify a public channel or group, "
+                "but the Bot API can't look up an arbitrary person's profile by username. For a person, send their "
+                "numeric Telegram user ID; the bot must also be able to access that user. For a channel or group, "
+                "check the public @username/chat ID and add the bot if needed."
+            )
+        else:
+            message = "That platform couldn't provide the profile photo. The profile may be private or its public page may block automated requests."
+        await update.effective_message.reply_text(message, parse_mode="HTML", reply_markup=back_keyboard())
     except (httpx.HTTPError, TelegramError) as exc:
         logger.warning("Provider request failed: %s", exc)
         await save_request(context, update.effective_user.id, platform, text, "error")
@@ -628,6 +831,18 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init(application: Application) -> None:
+    if TG_API_ID and TG_API_HASH:
+        from telethon import TelegramClient
+        client = TelegramClient(TG_SESSION, int(TG_API_ID), TG_API_HASH)
+        await client.connect()
+        if await client.is_user_authorized():
+            application.bot_data["mtproto_client"] = client
+            logger.info("Connected Telegram MTProto session")
+        else:
+            await client.disconnect()
+            logger.warning("MTProto session is not authorized. Run authorize_telegram.py first")
+    elif TG_API_ID or TG_API_HASH:
+        logger.warning("Set both TG_API_ID and TG_API_HASH to enable video profile lookup")
     if not MONGODB_URI:
         logger.warning("MONGODB_URI is missing; request history will be disabled")
         return
@@ -642,6 +857,9 @@ async def post_init(application: Application) -> None:
 
 
 async def post_shutdown(application: Application) -> None:
+    mtproto = application.bot_data.get("mtproto_client")
+    if mtproto is not None:
+        await mtproto.disconnect()
     client = application.bot_data.get("mongo_client")
     if client is not None:
         await client.close()
@@ -660,6 +878,7 @@ def build_telegram_application() -> Application:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CallbackQueryHandler(callbacks))
+    application.add_handler(MessageHandler(filters.FORWARDED, handle_forwarded))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     return application
 

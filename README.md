@@ -5,8 +5,9 @@ A button-driven Python Telegram bot for retrieving public profile pictures. It s
 ## Platform support and limits
 
 - **Telegram channels and groups:** use a public `@username`, `t.me` link, or numeric chat ID such as `-100…`. The bot must be able to access the chat. Chat photos are the current photo only.
-- **Telegram users:** enter a numeric Telegram user ID. The bot asks which photo number to download, or offers **Download all**. It sends photos in albums, newest first. **My Telegram photos** downloads photos visible to the person using the bot. Telegram's Bot API cannot resolve an arbitrary user's `@username` into a numeric user ID.
-- **Instagram, Threads, TikTok, X, Facebook, Reddit, Twitch, Pinterest:** submit a public profile username or profile URL. These adapters read public page metadata; the platforms can block automated requests, and private profiles are not accessed. They can stop working if a platform changes its page.
+- **Telegram users:** enter a public `@username` or t.me link for the current profile photo. Enter a numeric user ID to choose from accessible profile history or download all. Forward a message from a user, group, or channel to look up its photo when Telegram exposes the source.
+- **Instagram:** submit a public username or profile URL. The bot tries public page metadata without an API key. Instagram often blocks automated no-login requests, so a public profile may not resolve in the bot; if that happens, it offers a link to a free third-party web downloader. The bot does not ask for Instagram credentials.
+- **Threads, TikTok, X, Facebook, Reddit, Twitch, Pinterest:** submit a public profile username or profile URL. These adapters read public page metadata; the platforms can block automated requests, and private profiles are not accessed. They can stop working if a platform changes its page.
 - **YouTube:** submit a channel link, `@handle`, or channel ID. Works without an API key by reading public channel page metadata. Set `YOUTUBE_API_KEY` to use the official API instead; this is more reliable for resolving handles.
 - **Bluesky:** submit a handle or `bsky.app/profile/...` link. Uses Bluesky's public profile API.
 

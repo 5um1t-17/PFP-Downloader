@@ -611,11 +611,13 @@ async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT
         return
     try:
         mtproto = context.application.bot_data.get("mtproto_client")
+        logger.info("Telegram profile selection started: index=%s mtproto_connected=%s", index, mtproto is not None)
         if mtproto is not None:
             from telethon import functions, types
             entity = await mtproto.get_entity(state["user_id"])
             current_profile_photo = getattr(entity, "photo", None)
             current_has_video = bool(getattr(current_profile_photo, "has_video", False))
+            logger.info("MTProto target resolved: has_profile_photo=%s has_video=%s photo_id=%s", current_profile_photo is not None, current_has_video, getattr(current_profile_photo, "photo_id", None))
             photos = await mtproto(functions.photos.GetUserPhotosRequest(
                 user_id=entity, offset=0, max_id=0, limit=100
             ))
@@ -623,9 +625,11 @@ async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT
             if current_has_video and current_profile_photo:
                 current_id = getattr(current_profile_photo, "photo_id", None)
                 candidates = [p for p in candidates if p.id == current_id] or candidates
+            logger.info("MTProto profile records returned: count=%s candidate_count=%s video_records=%s", len(photos.photos), len(candidates), sum(bool(getattr(p, "video_sizes", None)) for p in candidates))
             video_record = next((p for p in candidates if getattr(p, "video_sizes", None)), None)
             if video_record:
                 video_size = max(video_record.video_sizes, key=lambda item: getattr(item, "size", 0))
+                logger.info("Profile video metadata found: variants=%s selected_type=%s selected_bytes=%s", len(video_record.video_sizes), video_size.type, video_size.size)
                 location = types.InputPhotoFileLocation(
                     id=video_record.id,
                     access_hash=video_record.access_hash,
@@ -635,13 +639,16 @@ async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT
                 video = await mtproto.download_file(location, file_size=video_size.size)
                 if not video:
                     raise RuntimeError("Telegram reported a profile video but returned no video bytes.")
+                logger.info("Profile video downloaded: bytes=%s", len(video))
                 await update.effective_message.reply_video(BytesIO(video), caption="Telegram profile video")
+                logger.info("Profile video sent to requesting chat")
                 await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} video", "success")
                 context.user_data.pop("photo_target", None)
                 await update.effective_message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
                 return
             if current_has_video:
                 raise RuntimeError("Telegram says this profile has a video, but the admin account could not retrieve the MPEG-4 media. No still image was sent.")
+            logger.info("No Telegram profile video was returned; using Bot API photo fallback")
         photo_page = await context.bot.get_user_profile_photos(user_id=state["user_id"], offset=index - 1, limit=1)
         if not photo_page.photos:
             await update.effective_message.reply_text("That photo is no longer available.", reply_markup=back_keyboard())
@@ -649,9 +656,9 @@ async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT
         size = photo_page.photos[0][-1]
         data = await download_telegram_file(context.bot, size.file_id)
         await update.effective_message.reply_photo(BytesIO(data), caption=f"Telegram profile photo {index} of {total}")
-    except TelegramError:
-        logger.exception("Could not send selected profile photo")
-        await update.effective_message.reply_text("Telegram couldn't download or send that photo. Please try again.", reply_markup=back_keyboard())
+    except Exception as exc:
+        logger.exception("Could not retrieve or send selected Telegram profile media (%s)", type(exc).__name__)
+        await update.effective_message.reply_text(f"Telegram couldn't retrieve or send that profile media ({type(exc).__name__}). Check service logs and try again.", reply_markup=back_keyboard())
         return
     await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} photo:{index}", "success")
     context.user_data.pop("photo_target", None)

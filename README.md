@@ -26,6 +26,10 @@ A button-driven Python Telegram bot for retrieving public profile pictures. It s
    python bot.py
    ```
 
+### Enable Telegram video profile lookups
+
+The Bot API only exposes profile photos. To let the bot retrieve video avatars, configure an admin Telegram account's MTProto session. Create an API ID and hash at [my.telegram.org](https://my.telegram.org), set `TG_API_ID` and `TG_API_HASH` in `.env`, and keep `TG_SESSION` set to the same value on the bot service. Install requirements, then run `python authorize_telegram.py` once in a secure terminal and complete Telegram's phone, login-code, and two-step-verification prompts. This creates the session file. Store that file securely and persist it across deploys, or the service will lose authorization. Never commit or share the session file. Restart the bot after authorization. If an avatar has no accessible video media, the bot falls back to the available profile photo.
+
 ## Deploy on Render Free
 
 Use a **Web Service** rather than a Background Worker. The web service receives Telegram updates through a webhook and binds to Render's assigned port.

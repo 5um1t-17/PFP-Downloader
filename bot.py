@@ -47,6 +47,7 @@ MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 TG_API_ID = os.getenv("TG_API_ID", "").strip()
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
 TG_SESSION = os.getenv("TG_SESSION", "telegram_admin").strip()
+TG_SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
 
 
 class SecretRedactionFilter(logging.Filter):
@@ -833,7 +834,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def post_init(application: Application) -> None:
     if TG_API_ID and TG_API_HASH:
         from telethon import TelegramClient
-        client = TelegramClient(TG_SESSION, int(TG_API_ID), TG_API_HASH)
+        if TG_SESSION_STRING:
+            from telethon.sessions import StringSession
+            session = StringSession(TG_SESSION_STRING)
+        else:
+            session = TG_SESSION
+        client = TelegramClient(session, int(TG_API_ID), TG_API_HASH)
         await client.connect()
         if await client.is_user_authorized():
             application.bot_data["mtproto_client"] = client

@@ -672,17 +672,52 @@ async def send_all_user_photos(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     total = state["total"]
     await update.effective_message.reply_text(f"Downloading {total} profile photo(s)…")
-    await context.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_PHOTO)
+    await context.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_DOCUMENT)
     sent = 0
+    videos_sent = 0
+    photos_sent = 0
     try:
+        mtproto = context.application.bot_data.get("mtproto_client")
+        mtproto_photos = []
+        if mtproto is not None:
+            from telethon import functions
+            entity = await mtproto.get_entity(state["user_id"])
+            mtproto_result = await mtproto(functions.photos.GetUserPhotosRequest(
+                user_id=entity, offset=0, max_id=0, limit=min(total, 100)
+            ))
+            mtproto_photos = mtproto_result.photos
+            logger.info("Bulk Telegram lookup: requested=%s mtproto_records=%s video_records=%s", total, len(mtproto_photos), sum(bool(getattr(p, "video_sizes", None)) for p in mtproto_photos))
         for offset in range(0, total, 10):
             page = await context.bot.get_user_profile_photos(
                 user_id=state["user_id"], offset=offset, limit=min(10, total - offset)
             )
             media = []
-            for photo_group in page.photos:
+            for local_index, photo_group in enumerate(page.photos):
+                absolute_index = offset + local_index
+                mt_photo = mtproto_photos[absolute_index] if absolute_index < len(mtproto_photos) else None
+                video_sizes = getattr(mt_photo, "video_sizes", None) or [] if mt_photo else []
+                if video_sizes and mtproto is not None:
+                    from telethon import types
+                    video_size = max(video_sizes, key=lambda item: getattr(item, "size", 0))
+                    location = types.InputPhotoFileLocation(
+                        id=mt_photo.id, access_hash=mt_photo.access_hash,
+                        file_reference=mt_photo.file_reference, thumb_size=video_size.type,
+                    )
+                    video = await mtproto.download_file(location, file_size=video_size.size)
+                    if not video:
+                        logger.error("Bulk lookup: video download empty at profile index %s", absolute_index + 1)
+                        continue
+                    await update.effective_message.reply_video(
+                        BytesIO(video), caption=f"Telegram profile video {absolute_index + 1}"
+                    )
+                    videos_sent += 1
+                    sent += 1
+                    logger.info("Bulk lookup: sent video index=%s bytes=%s", absolute_index + 1, len(video))
+                    await asyncio.sleep(0.5)
+                    continue
                 data = await download_telegram_file(context.bot, photo_group[-1].file_id)
                 media.append(InputMediaPhoto(BytesIO(data)))
+                photos_sent += 1
             if len(media) == 1:
                 await update.effective_message.reply_photo(media[0].media, caption=f"Telegram profile photo {offset + 1}")
             elif media:
@@ -693,7 +728,7 @@ async def send_all_user_photos(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.effective_message.reply_text("No profile photos were available to download.")
         else:
             await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} all ({sent})", "success")
-            await update.effective_message.reply_text(f"Sent {sent} profile photo(s).", reply_markup=main_keyboard())
+            await update.effective_message.reply_text(f"Sent {sent} profile item(s): {videos_sent} video(s), {photos_sent} photo(s).", reply_markup=main_keyboard())
     except TelegramError:
         logger.exception("Telegram failed while sending the profile photo album")
         await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} all ({sent})", "partial" if sent else "error")

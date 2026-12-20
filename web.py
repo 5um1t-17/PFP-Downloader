@@ -52,6 +52,13 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.head("/")
+@app.head("/healthz")
+async def health_check_head() -> None:
+    # Some uptime monitors issue HEAD even when configured for an HTTP check.
+    return None
+
+
 @app.post("/telegram-webhook")
 async def telegram_webhook(request: Request) -> dict[str, bool]:
     application: Application | None = getattr(request.app.state, "telegram_application", None)

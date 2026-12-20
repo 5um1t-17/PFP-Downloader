@@ -612,22 +612,43 @@ async def send_selected_user_photo(update: Update, context: ContextTypes.DEFAULT
     try:
         mtproto = context.application.bot_data.get("mtproto_client")
         if mtproto is not None:
-            from telethon import functions
+            from telethon import functions, types
             entity = await mtproto.get_entity(state["user_id"])
+            current_profile_photo = getattr(entity, "photo", None)
+            current_has_video = bool(getattr(current_profile_photo, "has_video", False))
             photos = await mtproto(functions.photos.GetUserPhotosRequest(
                 user_id=entity, offset=index - 1, max_id=0, limit=1
             ))
             if photos.photos:
                 profile_media = photos.photos[0]
                 video_sizes = getattr(profile_media, "video_sizes", None) or []
+                # The current profile's video is attached to its photo record. Find it
+                # by photo ID because the Bot API and MTProto history can order photos differently.
+                if current_has_video and current_profile_photo:
+                    current_id = getattr(current_profile_photo, "photo_id", None)
+                    if current_id is not None:
+                        matching = next((p for p in photos.photos if p.id == current_id), None)
+                        if matching is not None:
+                            profile_media = matching
+                            video_sizes = getattr(matching, "video_sizes", None) or []
                 if video_sizes:
-                    video = await mtproto.download_media(profile_media, file=bytes)
-                    if video:
-                        await update.effective_message.reply_video(BytesIO(video), caption=f"Telegram profile video {index} of {total}")
-                        await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} video:{index}", "success")
-                        context.user_data.pop("photo_target", None)
-                        await update.effective_message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
-                        return
+                    video_size = max(video_sizes, key=lambda item: getattr(item, "size", 0))
+                    location = types.InputPhotoFileLocation(
+                        id=profile_media.id,
+                        access_hash=profile_media.access_hash,
+                        file_reference=profile_media.file_reference,
+                        thumb_size=video_size.type,
+                    )
+                    video = await mtproto.download_file(location, file_size=video_size.size)
+                    if not video:
+                        raise RuntimeError("Telegram reported a profile video but returned no video bytes.")
+                    await update.effective_message.reply_video(BytesIO(video), caption=f"Telegram profile video {index} of {total}")
+                    await save_request(context, update.effective_user.id, "telegram", f"user:{state['user_id']} video:{index}", "success")
+                    context.user_data.pop("photo_target", None)
+                    await update.effective_message.reply_text("Done. Choose another platform or action:", reply_markup=main_keyboard())
+                    return
+                if current_has_video:
+                    raise RuntimeError("The current Telegram profile has a video, but Telegram did not return its video file. Check that the admin account can view this profile.")
         photo_page = await context.bot.get_user_profile_photos(user_id=state["user_id"], offset=index - 1, limit=1)
         if not photo_page.photos:
             await update.effective_message.reply_text("That photo is no longer available.", reply_markup=back_keyboard())
